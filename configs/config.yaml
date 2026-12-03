@@ -1,0 +1,28 @@
+paths:
+  templates_dir: "data/templates"
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  models_dir: "models"
+  figures_dir: "outputs/figures"
+  tables_dir: "outputs/tables"
+  label_map: "configs/label_map.json"
+
+data:
+  fps: 30
+  static_frame_stride: 3      # Lấy cách 3 frame cho video tĩnh
+  dynamic_seq_length: 30      # Cố định 30 frame cho mỗi mẫu động
+  min_detection_conf: 0.5
+  test_persons: ["Phi"]       # Người thuộc tập Test độc lập (còn lại vào Train/Val)
+  random_seed: 42
+
+training:
+  cv_folds: 5
+  dynamic_aug_factor: 4       # Nhân 4 lần tập Train nhánh động bằng Augmentation
+  ann_epochs: 60
+  lstm_epochs: 80
+  batch_size: 32
+
+camera:
+  flip_mirror: true           # Khóa đồng nhất hướng lật gương
+  motion_threshold: 0.35      # Ngưỡng Motion Gate phân biệt tĩnh / động
+  smooth_window: 7            # Làm mượt nhãn dự đoán nhánh tĩnh

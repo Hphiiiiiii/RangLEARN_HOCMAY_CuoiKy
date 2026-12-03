@@ -1,0 +1,15 @@
+{
+  "static": {
+    "A": "A", "B": "B", "C": "C", "D": "D", "E": "E",
+    "G": "G", "H": "H", "I": "I", "K": "K", "L": "L",
+    "M": "M", "N": "N", "O": "O", "P": "P", "Q": "Q",
+    "R": "R", "S": "S", "T": "T", "U": "U", "V": "V",
+    "X": "X", "Y": "Y"
+  },
+  "dynamic": {
+    "AW": "Ă", "AA": "Â", "DD": "Đ", "EE": "Ê",
+    "OO": "Ô", "OW": "Ơ", "UW": "Ư",
+    "Dau_Sac": "Dấu Sắc", "Dau_Huyen": "Dấu Huyền",
+    "Dau_Hoi": "Dấu Hỏi", "Dau_Nga": "Dấu Ngã", "Dau_Nang": "Dấu Nặng"
+  }
+}
