@@ -124,6 +124,12 @@ def main():
     y_all = le.fit_transform(y_all_str)
     num_classes = len(le.classes_)
 
+    # Kiểm tra nhanh các nhãn bị ít mẫu (< 3 clip)
+    counts = np.bincount(y_all, minlength=num_classes)
+    for cls_idx, cnt in enumerate(counts):
+        if cnt < 3:
+            print(f"[THIEU MAU] Nhan '{le.classes_[cls_idx]}' chi co {cnt} clip (can it nhat 3-5 clip)!")
+
     # 1. Chia tập độc lập theo người thực hiện
     is_test = np.isin(person_all, cfg["data"]["test_persons"])
     if is_test.sum() > 0 and (~is_test).sum() > 0:
@@ -131,15 +137,29 @@ def main():
         X_test, y_test = X_all[is_test], y_all[is_test]
         print(f"[CHIA TAP DOC LAP DONG] Train: {len(X_train_full)} chuoi | Test: {len(X_test)} chuoi")
     else:
-        print("[CANH BAO] Chua du du lieu theo person_id -> Tam chia Stratified 80/20.")
+        print("[CANH BAO] Chua du du lieu theo person_id -> Tam chia 80/20.")
+        strat1 = y_all if counts.min() >= 2 else None
         X_train_full, X_test, y_train_full, y_test = train_test_split(
-            X_all, y_all, test_size=0.2, stratify=y_all, random_state=seed
+            X_all, y_all, test_size=0.2, stratify=strat1, random_state=seed
         )
 
     # Tách 15% từ Train làm Validation theo dõi hội tụ
+    train_counts = np.bincount(y_train_full, minlength=num_classes)
+    strat2 = y_train_full if train_counts.min() >= 2 else None
     X_tr_raw, X_val_raw, y_tr_raw, y_val = train_test_split(
-        X_train_full, y_train_full, test_size=0.15, stratify=y_train_full, random_state=seed
+        X_train_full, y_train_full, test_size=0.15, stratify=strat2, random_state=seed
     )
+
+    # Đảm bảo tập Train có đủ mọi lớp để tránh lỗi XGBoost/SVC khi có lớp chỉ có 1-2 clip
+    missing_classes = set(range(num_classes)) - set(np.unique(y_tr_raw))
+    if missing_classes:
+        extra_X, extra_y = [], []
+        for mc in missing_classes:
+            idx = np.where(y_all == mc)[0][0]
+            extra_X.append(X_all[idx])
+            extra_y.append(y_all[idx])
+        X_tr_raw = np.concatenate([X_tr_raw, np.array(extra_X)], axis=0)
+        y_tr_raw = np.concatenate([y_tr_raw, np.array(extra_y)], axis=0)
 
     # 2. Data Augmentation CHỈ trên tập Train
     aug_factor = cfg["training"]["dynamic_aug_factor"]

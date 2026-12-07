@@ -1,0 +1,9 @@
+Model,Best_Params,CV_Macro_F1
+Gaussian_NB,{'var_smoothing': 1e-09},84.02
+Decision_Tree,"{'criterion': 'entropy', 'max_depth': 10}",77.84
+kNN,"{'metric': 'manhattan', 'n_neighbors': 3}",86.17
+AdaBoost,"{'learning_rate': 0.5, 'n_estimators': 100}",20.81
+Random_Forest,"{'max_depth': 15, 'n_estimators': 200}",89.93
+XGBoost,"{'learning_rate': 0.1, 'max_depth': 4, 'n_estimators': 100}",78.61
+SVM,"{'C': 10.0, 'gamma': 'scale', 'kernel': 'rbf'}",90.01
+ANN_MLP,"{'alpha': 0.0001, 'hidden_layer_sizes': (256, 128)}",80.05
