@@ -11,11 +11,9 @@ class GestureScorer:
     def __init__(
         self,
         template_path: str = "Data/processed/golden_templates.pkl",
-        processed_dir: str = None,
+        processed_dir: str = "Data/processed",
     ):
         self.template_path = template_path
-        if processed_dir is None:
-            processed_dir = os.path.dirname(template_path) or "Data/processed"
         self.templates = self._load_templates(template_path)
         self.fallback_templates = self._build_fallback_from_processed(processed_dir)
 
@@ -32,9 +30,10 @@ class GestureScorer:
 
     @staticmethod
     def _build_fallback_from_processed(processed_dir: str) -> dict:
-        """Tính vector mẫu chuẩn trung bình từ static_features.csv và dynamic_features.npz."""
+        """Tạo mẫu chuẩn trung bình trực tiếp từ static_features.csv và dynamic_features.npz."""
         fb = {"static": {}, "dynamic": {}}
 
+        # 1. Nhánh tĩnh từ static_features.csv
         static_csv = os.path.join(processed_dir, "static_features.csv")
         if os.path.exists(static_csv):
             try:
@@ -48,6 +47,7 @@ class GestureScorer:
             except Exception:
                 pass
 
+        # 2. Nhánh động từ dynamic_features.npz
         dyn_npz = os.path.join(processed_dir, "dynamic_features.npz")
         if os.path.exists(dyn_npz):
             try:
@@ -66,12 +66,24 @@ class GestureScorer:
             arr = entry.astype(np.float32)
             if arr.ndim == target_ndim + 1:
                 arr = np.mean(arr, axis=0)
-            return arr if arr.shape == target_shape else None
+            return arr
 
         if isinstance(entry, dict):
-            for k in ("feat_78", "mean_feat", "features", "seq_features", "template", "centroid", "mean", "X"):
+            preferred_keys = [
+                "feat_78", "mean_feat", "features", "seq_features",
+                "template", "centroid", "mean", "X", "angles", "mean_angles",
+            ]
+            for k in preferred_keys:
                 if k in entry and isinstance(entry[k], np.ndarray):
                     arr = entry[k].astype(np.float32)
+                    if arr.ndim == target_ndim + 1:
+                        arr = np.mean(arr, axis=0)
+                    if arr.shape == target_shape or (target_ndim == 1 and arr.shape == (15,)):
+                        return arr
+
+            for v in entry.values():
+                if isinstance(v, np.ndarray):
+                    arr = v.astype(np.float32)
                     if arr.ndim == target_ndim + 1:
                         arr = np.mean(arr, axis=0)
                     if arr.shape == target_shape:
@@ -89,8 +101,31 @@ class GestureScorer:
 
     def _get_label_template(self, label: str, sample: np.ndarray, mode: str = None):
         lbl_low = str(label).strip().lower()
+        candidates = []
 
-        # 1. Ưu tiên lấy mẫu trung bình từ dữ liệu đã trích xuất (khớp 100% số chiều)
+        if self.templates:
+            if mode:
+                branch_dict = self._find_in_dict(self.templates, mode.lower())
+                if isinstance(branch_dict, dict):
+                    hit = self._find_in_dict(branch_dict, lbl_low)
+                    if hit is not None:
+                        candidates.append(hit)
+
+            hit_root = self._find_in_dict(self.templates, lbl_low)
+            if hit_root is not None:
+                candidates.append(hit_root)
+
+            for v in self.templates.values():
+                if isinstance(v, dict):
+                    hit_sub = self._find_in_dict(v, lbl_low)
+                    if hit_sub is not None:
+                        candidates.append(hit_sub)
+
+        for cand in candidates:
+            arr = self._unwrap_array(cand, sample.ndim, sample.shape)
+            if arr is not None:
+                return arr
+
         if mode and mode.lower() in self.fallback_templates:
             if lbl_low in self.fallback_templates[mode.lower()]:
                 return self.fallback_templates[mode.lower()][lbl_low]
@@ -98,13 +133,6 @@ class GestureScorer:
             if lbl_low in self.fallback_templates[b]:
                 return self.fallback_templates[b][lbl_low]
 
-        # 2. Tìm bổ sung trong golden_templates.pkl
-        if self.templates:
-            for container in ([self._find_in_dict(self.templates, mode.lower())] if mode else []) + [self.templates]:
-                hit = self._find_in_dict(container, lbl_low)
-                arr = self._unwrap_array(hit, sample.ndim, sample.shape)
-                if arr is not None:
-                    return arr
         return None
 
     @staticmethod
@@ -123,6 +151,9 @@ class GestureScorer:
         tmpl = self._get_label_template(label, sample, mode=mode)
         if tmpl is None:
             return {"score": 0.0, "grade": "Chua co mau", "feedback": f"Thieu mau '{label}'"}
+
+        if sample.ndim == 1 and sample.shape[0] == 78 and tmpl.ndim == 1 and tmpl.shape[0] == 15:
+            sample = sample[63:78]
 
         if sample.ndim == 2 and tmpl.ndim == 2 and sample.shape[0] != tmpl.shape[0]:
             sample = self._align_sequence(sample, tmpl.shape[0])
