@@ -20,10 +20,8 @@ class SequenceClassifier(nn.Module):
     def __init__(self, input_dim: int, hidden_dim: int, num_classes: int, arch: str = "LSTM", dropout: float = 0.3):
         super().__init__()
         self.arch = arch
-        if arch == "LSTM":
-            self.rnn = nn.LSTM(input_dim, hidden_dim, num_layers=2, batch_first=True, dropout=dropout)
-        else:
-            self.rnn = nn.RNN(input_dim, hidden_dim, num_layers=2, batch_first=True, dropout=dropout)
+        rnn_cls = nn.LSTM if arch == "LSTM" else nn.RNN
+        self.rnn = rnn_cls(input_dim, hidden_dim, num_layers=2, batch_first=True, dropout=dropout)
         self.head = nn.Sequential(
             nn.Linear(hidden_dim, 64),
             nn.ReLU(),
@@ -60,11 +58,34 @@ def compute_metrics(y_true, y_pred, branch: str, model_name: str) -> dict:
     }
 
 
+def print_top_confusions(y_true, y_pred, class_names: list, top_k: int = 5):
+    """Liệt kê các cặp nhãn bị dự đoán nhầm nhiều nhất để phục vụ phân tích lỗi (QA)."""
+    labels = np.arange(len(class_names))
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+    row_sums = cm.sum(axis=1, keepdims=True)
+
+    pairs = []
+    for i in range(len(class_names)):
+        for j in range(len(class_names)):
+            if i != j and cm[i, j] > 0:
+                rate = (cm[i, j] / row_sums[i, 0] * 100.0) if row_sums[i, 0] > 0 else 0.0
+                pairs.append((int(cm[i, j]), rate, class_names[i], class_names[j]))
+
+    pairs.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    if not pairs:
+        print(" -> Khong co cap nhan nao bi nham lan tren tap Test!")
+        return
+
+    print(f"--- Top {min(top_k, len(pairs))} cap nhan nham lan nhieu nhat ---")
+    for cnt, rate, true_lbl, pred_lbl in pairs[:top_k]:
+        print(f"   * Thuc te '{true_lbl}' -> Du doan '{pred_lbl}': {cnt} mau ({rate:.1f}%)")
+
+
 def plot_confusion_matrix(y_true, y_pred, class_names, title: str, save_path: str):
     labels = np.arange(len(class_names))
     cm = confusion_matrix(y_true, y_pred, labels=labels)
 
-    fig_size = max(7, len(class_names) * 0.45)
+    fig_size = max(7.5, len(class_names) * 0.45)
     fig, ax = plt.subplots(figsize=(fig_size, fig_size * 0.85))
     im = ax.imshow(cm, interpolation="nearest", cmap=plt.cm.Blues)
     plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
@@ -113,15 +134,19 @@ def evaluate_static_branch(models_root: str, fig_dir: str) -> list:
     le = joblib.load(le_files[0])
     class_names = list(le.classes_)
 
+    has_all_models = os.path.exists(os.path.join(static_dir, "all_static_models.pkl"))
+
     results = []
     best_model_name = None
-    best_f1 = -1.0
+    best_f1_macro = -1.0
     best_preds = None
 
     print("\n================ DANH GIA NHANH TINH (STATIC) ================")
     for pkl_path in sorted(glob.glob(os.path.join(static_dir, "*.pkl"))):
         fname = os.path.basename(pkl_path)
         if "scaler" in fname or "label_encoder" in fname:
+            continue
+        if has_all_models and fname == "best_static.pkl":
             continue
 
         obj = joblib.load(pkl_path)
@@ -135,11 +160,12 @@ def evaluate_static_branch(models_root: str, fig_dir: str) -> list:
             results.append(metrics)
             print(
                 f" - {name:<18} | Acc: {metrics['Accuracy (%)']:6.2f}% | "
+                f"F1-Macro: {metrics['F1-Macro (%)']:6.2f}% | "
                 f"F1-Weighted: {metrics['F1-Weighted (%)']:6.2f}%"
             )
 
-            if metrics["F1-Weighted (%)"] >= best_f1:
-                best_f1 = metrics["F1-Weighted (%)"]
+            if metrics["F1-Macro (%)"] > best_f1_macro:
+                best_f1_macro = metrics["F1-Macro (%)"]
                 best_model_name = name
                 best_preds = y_pred
 
@@ -154,6 +180,7 @@ def evaluate_static_branch(models_root: str, fig_dir: str) -> list:
                 zero_division=0,
             )
         )
+        print_top_confusions(y_test, best_preds, class_names, top_k=5)
         plot_confusion_matrix(
             y_test,
             best_preds,
@@ -198,7 +225,6 @@ def evaluate_dynamic_branch(models_root: str, fig_dir: str) -> list:
     lstm_preds = None
 
     print("\n================ DANH GIA NHANH DONG (DYNAMIC) ================")
-    # 1. Đánh giá LSTM và RNN
     for model_name, pt_file in [("LSTM", "best_lstm.pt"), ("RNN_Baseline", "rnn_baseline.pt")]:
         pt_path = os.path.join(dyn_dir, pt_file)
         if os.path.exists(pt_path):
@@ -211,12 +237,12 @@ def evaluate_dynamic_branch(models_root: str, fig_dir: str) -> list:
             results.append(metrics)
             print(
                 f" - {model_name:<18} | Acc: {metrics['Accuracy (%)']:6.2f}% | "
+                f"F1-Macro: {metrics['F1-Macro (%)']:6.2f}% | "
                 f"F1-Weighted: {metrics['F1-Weighted (%)']:6.2f}%"
             )
             if model_name == "LSTM":
                 lstm_preds = y_pred
 
-    # 2. Đánh giá SVM_Seq và XGBoost_Seq đối chứng
     ml_path = os.path.join(dyn_dir, "ml_baselines_dynamic.pkl")
     if os.path.exists(ml_path):
         ml_models = joblib.load(ml_path)
@@ -226,6 +252,7 @@ def evaluate_dynamic_branch(models_root: str, fig_dir: str) -> list:
             results.append(metrics)
             print(
                 f" - {name:<18} | Acc: {metrics['Accuracy (%)']:6.2f}% | "
+                f"F1-Macro: {metrics['F1-Macro (%)']:6.2f}% | "
                 f"F1-Weighted: {metrics['F1-Weighted (%)']:6.2f}%"
             )
 
@@ -240,6 +267,7 @@ def evaluate_dynamic_branch(models_root: str, fig_dir: str) -> list:
                 zero_division=0,
             )
         )
+        print_top_confusions(y_test, lstm_preds, class_names, top_k=5)
         plot_confusion_matrix(
             y_test,
             lstm_preds,
@@ -254,30 +282,42 @@ def evaluate_dynamic_branch(models_root: str, fig_dir: str) -> list:
 def plot_overall_comparison(df: pd.DataFrame, save_path: str):
     if df.empty:
         return
-    labels = [f"{r['Model']}\n({r['Branch']})" for _, r in df.iterrows()]
+    labels = [f"{r['Model']} ({r['Branch']})" for _, r in df.iterrows()]
     x = np.arange(len(labels))
     width = 0.36
 
-    fig, ax = plt.subplots(figsize=(max(8, len(labels) * 1.3), 5))
+    fig, ax = plt.subplots(figsize=(max(10, len(labels) * 1.15), 5.5))
     rects1 = ax.bar(x - width / 2, df["Accuracy (%)"], width, label="Accuracy (%)", color="#2b6cb0")
-    rects2 = ax.bar(x + width / 2, df["F1-Weighted (%)"], width, label="F1-Weighted (%)", color="#38a169")
+    rects2 = ax.bar(x + width / 2, df["F1-Macro (%)"], width, label="F1-Macro (%)", color="#38a169")
 
     ax.set_ylabel("Diem so (%)")
     ax.set_title("So sanh hieu nang cac mo hinh (Static & Dynamic)", fontweight="bold")
     ax.set_xticks(x)
-    ax.set_xticklabels(labels)
-    ax.set_ylim(0, 112)
+    ax.set_xticklabels(labels, rotation=30, ha="right")
+    ax.set_ylim(0, 114)
     ax.legend()
     ax.grid(axis="y", linestyle="--", alpha=0.4)
 
     for rect in rects1:
         h = rect.get_height()
-        ax.annotate(f"{h:.1f}", xy=(rect.get_x() + rect.get_width() / 2, h),
-                    xytext=(0, 3), textcoords="offset points", ha="center", fontsize=8)
+        ax.annotate(
+            f"{h:.1f}",
+            xy=(rect.get_x() + rect.get_width() / 2, h),
+            xytext=(0, 3),
+            textcoords="offset points",
+            ha="center",
+            fontsize=8,
+        )
     for rect in rects2:
         h = rect.get_height()
-        ax.annotate(f"{h:.1f}", xy=(rect.get_x() + rect.get_width() / 2, h),
-                    xytext=(0, 3), textcoords="offset points", ha="center", fontsize=8)
+        ax.annotate(
+            f"{h:.1f}",
+            xy=(rect.get_x() + rect.get_width() / 2, h),
+            xytext=(0, 3),
+            textcoords="offset points",
+            ha="center",
+            fontsize=8,
+        )
 
     plt.tight_layout()
     plt.savefig(save_path, dpi=300)
@@ -288,7 +328,9 @@ def main():
     cfg = load_config()
     models_dir = cfg["paths"]["models_dir"]
     fig_dir = cfg["paths"]["figures_dir"]
+    tables_dir = cfg.get("paths", {}).get("tables_dir", fig_dir)
     os.makedirs(fig_dir, exist_ok=True)
+    os.makedirs(tables_dir, exist_ok=True)
 
     all_results = []
     all_results.extend(evaluate_static_branch(models_dir, fig_dir))
@@ -299,7 +341,7 @@ def main():
         return
 
     df_summary = pd.DataFrame(all_results)
-    csv_path = os.path.join(fig_dir, "evaluation_summary.csv")
+    csv_path = os.path.join(tables_dir, "evaluation_summary.csv")
     df_summary.to_csv(csv_path, index=False, encoding="utf-8-sig")
 
     chart_path = os.path.join(fig_dir, "model_comparison_all.png")

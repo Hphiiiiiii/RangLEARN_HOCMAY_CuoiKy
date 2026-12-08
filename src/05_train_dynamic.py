@@ -2,7 +2,6 @@ import os
 import yaml
 import joblib
 import numpy as np
-import pandas as pd
 import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
@@ -19,10 +18,8 @@ class SequenceClassifier(nn.Module):
     def __init__(self, input_dim: int, hidden_dim: int, num_classes: int, arch: str = "LSTM", dropout: float = 0.3):
         super().__init__()
         self.arch = arch
-        if arch == "LSTM":
-            self.rnn = nn.LSTM(input_dim, hidden_dim, num_layers=2, batch_first=True, dropout=dropout)
-        else:
-            self.rnn = nn.RNN(input_dim, hidden_dim, num_layers=2, batch_first=True, dropout=dropout)
+        rnn_cls = nn.LSTM if arch == "LSTM" else nn.RNN
+        self.rnn = rnn_cls(input_dim, hidden_dim, num_layers=2, batch_first=True, dropout=dropout)
         self.head = nn.Sequential(
             nn.Linear(hidden_dim, 64),
             nn.ReLU(),
@@ -32,7 +29,7 @@ class SequenceClassifier(nn.Module):
 
     def forward(self, x):
         out, _ = self.rnn(x)
-        last_step = out[:, -1, :]  # Lấy trạng thái ẩn tại khung hình cuối cùng
+        last_step = out[:, -1, :]
         return self.head(last_step)
 
 
@@ -41,13 +38,23 @@ def load_config():
         return yaml.safe_load(f)
 
 
+def safe_train_test_split(X, y, test_size: float, seed: int):
+    """Chia tập dữ liệu an toàn, chỉ bật stratify khi số mẫu test >= số lớp và mỗi lớp có >= 2 mẫu."""
+    unique_cls, cls_counts = np.unique(y, return_counts=True)
+    n_cls = len(unique_cls)
+    n_test = int(np.ceil(len(y) * test_size))
+    can_stratify = (cls_counts.min() >= 2) and (n_test >= n_cls) and ((len(y) - n_test) >= n_cls)
+    strat = y if can_stratify else None
+    return train_test_split(X, y, test_size=test_size, stratify=strat, random_state=seed)
+
+
 def summarize_sequence_for_classical_ml(X: np.ndarray) -> np.ndarray:
-    """Rút gọn chuỗi (N, 30, 90) -> vector phẳng (N, 630) để chạy đối chứng SVM và XGBoost."""
+    """Rút gọn chuỗi (N, T, D) -> vector phẳng (N, 7*D) để chạy đối chứng SVM và XGBoost."""
     T = X.shape[1]
     key_idx = np.linspace(0, T - 1, 5).astype(int)
-    key_frames = X[:, key_idx, :].reshape(X.shape[0], -1)  # 5 * 90 = 450
-    mean_feat = X.mean(axis=1)                             # 90
-    std_feat = X.std(axis=1)                               # 90
+    key_frames = X[:, key_idx, :].reshape(X.shape[0], -1)
+    mean_feat = X.mean(axis=1)
+    std_feat = X.std(axis=1)
     return np.concatenate([key_frames, mean_feat, std_feat], axis=1).astype(np.float32)
 
 
@@ -59,16 +66,20 @@ def train_torch_seq_model(X_tr, y_tr, X_val, y_val, num_classes, arch="LSTM", ep
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
 
-    train_loader = DataLoader(TensorDataset(torch.tensor(X_tr), torch.tensor(y_tr, dtype=torch.long)),
-                              batch_size=batch_size, shuffle=True)
+    train_loader = DataLoader(
+        TensorDataset(torch.tensor(X_tr), torch.tensor(y_tr, dtype=torch.long)),
+        batch_size=batch_size,
+        shuffle=True,
+    )
     X_val_t = torch.tensor(X_val).to(device)
     y_val_t = torch.tensor(y_val, dtype=torch.long).to(device)
 
     history = {"train_loss": [], "val_loss": [], "train_acc": [], "val_acc": []}
     best_val_acc = -1.0
-    best_state = None
+    best_val_loss = float("inf")
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
-    for epoch in range(epochs):
+    for _ in range(epochs):
         model.train()
         total_loss, correct, total = 0.0, 0, 0
         for bx, by in train_loader:
@@ -77,6 +88,7 @@ def train_torch_seq_model(X_tr, y_tr, X_val, y_val, num_classes, arch="LSTM", ep
             logits = model(bx)
             loss = criterion(logits, by)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
 
             total_loss += loss.item() * len(by)
@@ -94,9 +106,11 @@ def train_torch_seq_model(X_tr, y_tr, X_val, y_val, num_classes, arch="LSTM", ep
         history["train_acc"].append(correct / total)
         history["val_acc"].append(val_acc)
 
-        if val_acc >= best_val_acc:
+        is_better = (val_acc > best_val_acc) or (np.isclose(val_acc, best_val_acc) and val_loss < best_val_loss)
+        if is_better:
             best_val_acc = val_acc
-            best_state = {k: v.cpu() for k, v in model.state_dict().items()}
+            best_val_loss = val_loss
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
     model.load_state_dict(best_state)
     model.cpu().eval()
@@ -124,7 +138,6 @@ def main():
     y_all = le.fit_transform(y_all_str)
     num_classes = len(le.classes_)
 
-    # Kiểm tra nhanh các nhãn bị ít mẫu (< 3 clip)
     counts = np.bincount(y_all, minlength=num_classes)
     for cls_idx, cnt in enumerate(counts):
         if cnt < 3:
@@ -138,16 +151,13 @@ def main():
         print(f"[CHIA TAP DOC LAP DONG] Train: {len(X_train_full)} chuoi | Test: {len(X_test)} chuoi")
     else:
         print("[CANH BAO] Chua du du lieu theo person_id -> Tam chia 80/20.")
-        strat1 = y_all if counts.min() >= 2 else None
-        X_train_full, X_test, y_train_full, y_test = train_test_split(
-            X_all, y_all, test_size=0.2, stratify=strat1, random_state=seed
+        X_train_full, X_test, y_train_full, y_test = safe_train_test_split(
+            X_all, y_all, test_size=0.2, seed=seed
         )
 
     # Tách 15% từ Train làm Validation theo dõi hội tụ
-    train_counts = np.bincount(y_train_full, minlength=num_classes)
-    strat2 = y_train_full if train_counts.min() >= 2 else None
-    X_tr_raw, X_val_raw, y_tr_raw, y_val = train_test_split(
-        X_train_full, y_train_full, test_size=0.15, stratify=strat2, random_state=seed
+    X_tr_raw, X_val_raw, y_tr_raw, y_val = safe_train_test_split(
+        X_train_full, y_train_full, test_size=0.15, seed=seed
     )
 
     # Đảm bảo tập Train có đủ mọi lớp để tránh lỗi XGBoost/SVC khi có lớp chỉ có 1-2 clip
@@ -179,14 +189,20 @@ def main():
     print("\n=== HUAN LUYEN MO HINH CHUOI (LSTM & RNN) ===")
     lstm_model, lstm_hist = train_torch_seq_model(X_tr, y_tr_aug, X_val, y_val, num_classes, "LSTM", epochs, batch_size, 1e-3, seed)
     rnn_model, _ = train_torch_seq_model(X_tr, y_tr_aug, X_val, y_val, num_classes, "RNN", epochs, batch_size, 1e-3, seed)
-    print(f" - LSTM Best Val Acc: {max(lstm_hist['val_acc'])*100:.2f}%")
+    print(f" - LSTM Best Val Acc: {max(lstm_hist['val_acc'])*100:.2f}% | Best Val Loss: {min(lstm_hist['val_loss']):.4f}")
 
     # 5. Huấn luyện SVM & XGBoost đối chứng trên đặc trưng tóm tắt chuỗi
     X_tr_ml = summarize_sequence_for_classical_ml(X_tr)
     X_te_ml = summarize_sequence_for_classical_ml(X_te)
 
     svm_dyn = SVC(C=10.0, kernel="rbf", probability=True, random_state=seed).fit(X_tr_ml, y_tr_aug)
-    xgb_dyn = XGBClassifier(n_estimators=150, max_depth=5, learning_rate=0.1, eval_metric="mlogloss", random_state=seed).fit(X_tr_ml, y_tr_aug)
+    xgb_dyn = XGBClassifier(
+        n_estimators=150,
+        max_depth=5,
+        learning_rate=0.1,
+        eval_metric="mlogloss",
+        random_state=seed,
+    ).fit(X_tr_ml, y_tr_aug)
 
     # 6. Vẽ Learning Curve của LSTM
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
@@ -211,10 +227,14 @@ def main():
     # 7. Lưu toàn bộ artifacts nhánh động
     joblib.dump(scaler, os.path.join(model_dir, "scaler_dynamic.pkl"))
     joblib.dump(le, os.path.join(model_dir, "label_encoder_dynamic.pkl"))
-    torch.save({"state_dict": lstm_model.state_dict(), "input_dim": D, "hidden_dim": 64, "num_classes": num_classes, "arch": "LSTM"},
-               os.path.join(model_dir, "best_lstm.pt"))
-    torch.save({"state_dict": rnn_model.state_dict(), "input_dim": D, "hidden_dim": 64, "num_classes": num_classes, "arch": "RNN"},
-               os.path.join(model_dir, "rnn_baseline.pt"))
+    torch.save(
+        {"state_dict": lstm_model.state_dict(), "input_dim": D, "hidden_dim": 64, "num_classes": num_classes, "arch": "LSTM"},
+        os.path.join(model_dir, "best_lstm.pt"),
+    )
+    torch.save(
+        {"state_dict": rnn_model.state_dict(), "input_dim": D, "hidden_dim": 64, "num_classes": num_classes, "arch": "RNN"},
+        os.path.join(model_dir, "rnn_baseline.pt"),
+    )
     joblib.dump({"SVM_Seq": svm_dyn, "XGBoost_Seq": xgb_dyn}, os.path.join(model_dir, "ml_baselines_dynamic.pkl"))
     np.savez_compressed(os.path.join(model_dir, "dynamic_test_split.npz"), X_test=X_te, X_test_ml=X_te_ml, y_test=y_test)
 
